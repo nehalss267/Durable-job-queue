@@ -1,0 +1,121 @@
+x-app-environment: &app-environment
+  DATABASE_URL: postgresql+psycopg://queue:queue@db:5432/queue
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  PARTNER_API_URL: http://partner:8001
+  PARTNER_TIMEOUT_SECONDS: ${PARTNER_TIMEOUT_SECONDS:-10}
+  DEFAULT_MAX_ATTEMPTS: ${DEFAULT_MAX_ATTEMPTS:-5}
+  RETRY_BASE_SECONDS: ${RETRY_BASE_SECONDS:-2}
+  RETRY_MAX_SECONDS: ${RETRY_MAX_SECONDS:-300}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+  WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-30}
+  WORKER_HEARTBEAT_INTERVAL_SECONDS: ${WORKER_HEARTBEAT_INTERVAL_SECONDS:-5}
+  WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS:-0.25}
+  WORKER_TIMEOUT_SECONDS: ${WORKER_TIMEOUT_SECONDS:-300}
+  WORKER_REAP_INTERVAL_SECONDS: ${WORKER_REAP_INTERVAL_SECONDS:-5}
+  WORKER_SHUTDOWN_GRACE_SECONDS: ${WORKER_SHUTDOWN_GRACE_SECONDS:-25}
+  WORKER_ALIVE_WINDOW_SECONDS: ${WORKER_ALIVE_WINDOW_SECONDS:-30}
+  STATS_BACKLOG_ALERT_SECONDS: ${STATS_BACKLOG_ALERT_SECONDS:-60}
+  STATS_THROUGHPUT_WINDOW_MINUTES: ${STATS_THROUGHPUT_WINDOW_MINUTES:-5}
+
+x-app-build: &app-build
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: pg-job-queue:local
+
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: queue
+      POSTGRES_PASSWORD: queue
+      POSTGRES_DB: queue
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - queue-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U queue -d queue"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  migrate:
+    <<: *app-build
+    command: ["alembic", "upgrade", "head"]
+    environment: *app-environment
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app-build
+    command:
+      [
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--proxy-headers",
+      ]
+    environment: *app-environment
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  worker:
+    <<: *app-build
+    command: ["python", "-m", "app.worker"]
+    environment: *app-environment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+
+  partner:
+    <<: *app-build
+    command:
+      ["uvicorn", "app.mock_partner.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      <<: *app-environment
+      PARTNER_FAILURE_RATE: ${PARTNER_FAILURE_RATE:-0.3}
+      PARTNER_MIN_LATENCY_MS: ${PARTNER_MIN_LATENCY_MS:-150}
+      PARTNER_MAX_LATENCY_MS: ${PARTNER_MAX_LATENCY_MS:-1200}
+      PARTNER_ALLOW_CONFIG: ${PARTNER_ALLOW_CONFIG:-true}
+    ports:
+      - "${PARTNER_PORT:-8001}:8001"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/_health', timeout=3).status == 200 else 1)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+volumes:
+  queue-data:
