@@ -11,6 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.db import get_session
@@ -87,34 +88,74 @@ app = FastAPI(title="Mock Partner API", version="0.1.0")
 @app.post("/charge")
 def charge(body: ChargeRequest, session: SessionDep) -> dict[str, Any]:
     runtime = _get_runtime()
+    key = body.idempotency_key
+    existing = session.scalar(select(PartnerCall).where(PartnerCall.idempotency_key == key))
+    if existing is not None and existing.outcome == "accepted":
+        return {
+            "ok": True,
+            "call_id": str(existing.id),
+            "outcome": "accepted",
+            "replayed": True,
+        }
+
     failed = random.random() < runtime.failure_rate
     outcome = "rejected" if failed else "accepted"
-    call = PartnerCall(
-        idempotency_key=body.idempotency_key,
-        request=body.model_dump(mode="json"),
-        outcome=outcome,
-    )
-    session.add(call)
-    session.commit()
-    call_id = call.id
+    request = body.model_dump(mode="json")
 
     if runtime.max_latency_ms > 0:
         latency_ms = random.uniform(runtime.min_latency_ms, runtime.max_latency_ms)
         time.sleep(latency_ms / 1000)
+
+    stmt = (
+        pg_insert(PartnerCall)
+        .values(
+            idempotency_key=key,
+            request=request,
+            outcome=outcome,
+            attempts=1,
+        )
+        .on_conflict_do_update(
+            index_elements=[PartnerCall.idempotency_key],
+            set_={
+                "request": request,
+                "outcome": outcome,
+                "received_at": func.now(),
+                "attempts": PartnerCall.attempts + 1,
+            },
+            where=PartnerCall.outcome == "rejected",
+        )
+        .returning(PartnerCall.id)
+    )
+    call_id = session.execute(stmt).scalar_one_or_none()
+    if call_id is None:
+        stored = session.scalar(select(PartnerCall).where(PartnerCall.idempotency_key == key))
+        session.commit()
+        if stored is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"error": "partner_receipt_unavailable"},
+            )
+        return {
+            "ok": True,
+            "call_id": str(stored.id),
+            "outcome": "accepted",
+            "replayed": True,
+        }
+    session.commit()
 
     if failed:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"error": "simulated_partner_failure", "call_id": str(call_id)},
         )
-    return {"ok": True, "call_id": str(call_id), "outcome": outcome}
+    return {"ok": True, "call_id": str(call_id), "outcome": outcome, "replayed": False}
 
 
 def _received_rows(session: Session, key: str | None) -> list[dict[str, Any]]:
     stmt = (
         select(
             PartnerCall.idempotency_key,
-            func.count(),
+            func.sum(PartnerCall.attempts),
             func.count().filter(PartnerCall.outcome == "accepted"),
             func.count().filter(PartnerCall.outcome == "rejected"),
             func.min(PartnerCall.received_at),
@@ -132,6 +173,7 @@ def _received_rows(session: Session, key: str | None) -> list[dict[str, Any]]:
             {
                 "idempotency_key": str(row[0]),
                 "calls": int(row[1]),
+                "attempts": int(row[1]),
                 "accepted": int(row[2]),
                 "rejected": int(row[3]),
                 "first_seen": row[4].isoformat() if isinstance(row[4], datetime) else None,

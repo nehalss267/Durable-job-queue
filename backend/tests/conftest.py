@@ -91,7 +91,10 @@ def clean_database(prepare_database: None) -> Iterator[None]:
     engine = create_engine(os.environ["DATABASE_URL"], poolclass=NullPool)
     with engine.begin() as connection:
         connection.execute(
-            text("TRUNCATE TABLE jobs, workers, partner_calls RESTART IDENTITY CASCADE")
+            text(
+                "TRUNCATE TABLE jobs, job_attempts, operator_actions, workers, "
+                "partner_calls RESTART IDENTITY CASCADE"
+            )
         )
     engine.dispose()
     yield
@@ -141,6 +144,6 @@ def partner_server() -> Iterator[str]:
 @pytest.fixture
 def partner(partner_server: str) -> Iterator[str]:
     """Partner with failures disabled. Tests enable them when needed."""
-    configure_partner(partner_server, failure_rate=0.0, min_latency_ms=0, max_latency_ms=0)
     httpx.post(f"{partner_server}/_reset", timeout=5).raise_for_status()
+    configure_partner(partner_server, failure_rate=0.0, min_latency_ms=0, max_latency_ms=0)
     yield partner_server

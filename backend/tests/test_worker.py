@@ -116,9 +116,8 @@ def test_transient_failures_retry_until_success(client: TestClient, partner: str
 
     record = received_for(partner, job_id)
     assert record is not None
-    assert record["calls"] >= 2
+    assert record["attempts"] >= 2
     assert record["accepted"] >= 1
-    assert record["rejected"] >= 1
 
 
 def test_dead_letter_is_kept_and_can_be_retried(client: TestClient, partner: str) -> None:
