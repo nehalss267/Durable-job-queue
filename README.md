@@ -66,10 +66,14 @@ The first three endpoints are the fixed contract. The rest are for operators and
 | `GET` | `/jobs/{id}` | Status, attempts, `last_error`, `result`, timestamps. |
 | `GET` | `/stats` | Counts, backlog, leases, workers, throughput and alerts. |
 | `GET` | `/jobs` | List and filter by `status`, `limit` (1-200), `offset`. |
-| `POST` | `/jobs/{id}/retry` | Requeue a `failed` job. Returns 202 or 409. |
+| `GET` | `/jobs/{id}/attempts` | Durable per-attempt history. |
+| `POST` | `/jobs/{id}/retry` | Requeue a `failed` job with optional `reason`. Returns 202 or 409. |
 | `GET` | `/job-types` | Registered handler names. |
 | `GET` | `/healthz` | Database health check. |
 | `POST` | `/maintenance/reap` | Recover expired leases now. |
+
+Operator routes accept `X-API-Key` when `OPERATOR_API_KEY` is configured. Manual
+retry keeps cumulative attempts and writes an auditable `operator_actions` row.
 
 ### Submission
 
@@ -90,7 +94,9 @@ The first three endpoints are the fixed contract. The rest are for operators and
 - `max_attempts` defaults to `DEFAULT_MAX_ATTEMPTS` (5).
 - `idempotency_key` can also be sent as the `Idempotency-Key` header. Different values in both places return 422.
 
-A replay returns the original job with `Idempotent-Replayed: true`. Without a key, two identical requests create two jobs.
+A replay returns the original job with `Idempotent-Replayed: true`. Reusing a
+key with a different canonical body returns `409`. Without a key, two identical
+requests create two jobs.
 
 ### Job statuses
 
@@ -121,7 +127,13 @@ Settings come from environment variables. See `.env.example`; Compose passes the
 | `PARTNER_TIMEOUT_SECONDS` | `10` | Per-request HTTP timeout |
 | `DEFAULT_MAX_ATTEMPTS` | `5` | Used when a submission omits `max_attempts` |
 | `RETRY_BASE_SECONDS` | `2` | Backoff base |
-| `RETRY_MAX_SECONDS` | `300` | Backoff cap |
+| `RETRY_MAX_SECONDS` | `300` | Backoff cap, including jitter |
+| `MAX_PAYLOAD_BYTES` | `65536` | Serialized submission payload limit |
+| `MAX_RESULT_BYTES` | `65536` | Serialized handler result limit |
+| `MAX_ERROR_CHARS` | `4000` | Stored `last_error` limit |
+| `PRIORITY_AGE_SECONDS` | `300` | Seconds per effective-priority point |
+| `PRIORITY_AGE_CAP` | `2` | Maximum age boost |
+| `OPERATOR_API_KEY` | unset | If set, required as `X-API-Key` on operator routes |
 | `WORKER_CONCURRENCY` | `4` | Handler threads per worker |
 | `WORKER_LEASE_SECONDS` | `30` | Lease length, extended by heartbeat |
 | `WORKER_HEARTBEAT_INTERVAL_SECONDS` | `5` | Heartbeat interval |
