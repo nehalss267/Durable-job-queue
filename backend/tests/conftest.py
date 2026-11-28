@@ -91,7 +91,10 @@ def clean_database(prepare_database: None) -> Iterator[None]:
     engine = create_engine(os.environ["DATABASE_URL"], poolclass=NullPool)
     with engine.begin() as connection:
         connection.execute(
-            text("TRUNCATE TABLE jobs, workers, partner_calls RESTART IDENTITY CASCADE")
+            text(
+                "TRUNCATE TABLE jobs, job_attempts, operator_actions, workers, "
+                "partner_calls RESTART IDENTITY CASCADE"
+            )
         )
     engine.dispose()
     yield
