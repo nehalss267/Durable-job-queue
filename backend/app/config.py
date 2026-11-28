@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     default_max_attempts: int = Field(default=5, ge=1, le=100)
     retry_base_seconds: float = Field(default=2.0, ge=0)
     retry_max_seconds: float = Field(default=300.0, ge=0)
+    max_payload_bytes: int = Field(default=65536, ge=1)
+    max_result_bytes: int = Field(default=65536, ge=1)
+    max_error_chars: int = Field(default=4000, ge=1)
+    priority_age_seconds: float = Field(default=300.0, gt=0)
+    priority_age_cap: int = Field(default=2, ge=0, le=9)
+    operator_api_key: str | None = None
 
     worker_id: str | None = None
     worker_concurrency: int = Field(default=4, ge=1, le=64)
