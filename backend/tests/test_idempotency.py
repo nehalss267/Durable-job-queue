@@ -53,13 +53,16 @@ def test_no_key_means_no_deduplication(client: TestClient) -> None:
     assert first.json()["id"] != second.json()["id"]
 
 
-def test_replay_returns_original_not_new_payload(client: TestClient) -> None:
+def test_reusing_a_key_with_a_different_body_is_rejected(client: TestClient) -> None:
     headers = {"Idempotency-Key": "same-key"}
     first = client.post("/jobs", json={"name": "noop", "payload": {"v": 1}}, headers=headers)
     second = client.post("/jobs", json={"name": "noop", "payload": {"v": 2}}, headers=headers)
-    assert second.status_code == 200
-    assert second.json()["payload"] == {"v": 1}
-    assert second.json()["id"] == first.json()["id"]
+    assert first.status_code == 201
+    assert second.status_code == 409
+    replay = client.post("/jobs", json={"name": "noop", "payload": {"v": 1}}, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["id"] == first.json()["id"]
+    assert job_count() == 1
 
 
 def test_concurrent_submissions_with_same_key_create_one_job() -> None:
@@ -67,7 +70,7 @@ def test_concurrent_submissions_with_same_key_create_one_job() -> None:
         with TestClient(app) as client:
             response = client.post(
                 "/jobs",
-                json={"name": "noop", "payload": {"index": index}},
+                json={"name": "noop", "payload": {"shared": True}},
                 headers={"Idempotency-Key": "race-key"},
             )
             return response.status_code, response.json()["id"]

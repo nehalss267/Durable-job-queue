@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.config import get_settings
 from app.models import JobStatus
 
 
@@ -36,10 +39,25 @@ class JobCreate(BaseModel):
         return stripped
 
     @model_validator(mode="after")
-    def _normalise_run_at(self) -> Self:
+    def _normalise_and_validate(self) -> Self:
         if self.run_at is not None and self.run_at.tzinfo is None:
             object.__setattr__(self, "run_at", self.run_at.replace(tzinfo=UTC))
+        encoded = json.dumps(
+            self.payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode()
+        if len(encoded) > get_settings().max_payload_bytes:
+            raise ValueError("payload exceeds the configured size limit")
         return self
+
+    def fingerprint(self) -> str:
+        """Stable hash of the request fields that affect the created job."""
+        data = self.model_dump(mode="json", exclude={"idempotency_key"})
+        if self.run_at is not None:
+            data["run_at"] = self.run_at.astimezone(UTC).isoformat()
+        canonical = json.dumps(
+            data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 class JobRead(BaseModel):
@@ -66,6 +84,34 @@ class JobList(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class RetryRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def _strip_reason(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+
+class JobAttemptRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    job_id: uuid.UUID
+    attempt_number: int
+    worker_id: str
+    lease_token_hash: str
+    started_at: datetime
+    finished_at: datetime | None
+    outcome: str
+    error_code: str | None
+    error_message: str | None
+    result_summary: dict[str, Any] | None
 
 
 class StatusCounts(BaseModel):
