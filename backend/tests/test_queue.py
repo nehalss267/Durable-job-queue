@@ -4,9 +4,11 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+import pytest
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from app.config import Settings
 from app.db import get_session_factory
 from app.models import Job, JobStatus
 from app.queue import (
@@ -304,12 +306,65 @@ def test_stale_worker_cannot_complete_after_reclaim() -> None:
         assert stored.result == {"fresh": True}
 
 
-def test_retry_delay_is_deterministic_and_capped() -> None:
-    first = retry_delay_seconds(3, BASE, CAP, "token")
-    second = retry_delay_seconds(3, BASE, CAP, "token")
-    other = retry_delay_seconds(3, BASE, CAP, "different")
+def test_retry_delay_is_deterministic_additive_and_capped() -> None:
+    first = retry_delay_seconds(2, BASE, CAP, "token")
+    second = retry_delay_seconds(2, BASE, CAP, "token")
+    other = retry_delay_seconds(2, BASE, CAP, "different")
     assert first == second
     assert first != other
-    assert CAP * 0.5 <= first <= CAP
-    assert retry_delay_seconds(100, BASE, CAP, "token") <= CAP
+    assert BASE * 2 <= first < BASE * 4
+    assert retry_delay_seconds(100, BASE, CAP, "token") == CAP
     assert retry_delay_seconds(1, 0, CAP, "token") == 0.0
+
+
+def test_retry_after_uses_database_clock() -> None:
+    with get_session_factory()() as session:
+        job = make_job(session)
+    with get_session_factory()() as session:
+        claimed = claim_one(session, "worker-a", 30)
+        assert claimed is not None
+        token = claimed.lock_token
+        assert token is not None
+        result = fail_job(
+            session,
+            job_id=claimed.id,
+            attempts=claimed.attempts,
+            max_attempts=claimed.max_attempts,
+            lock_token=token,
+            error="rate limited",
+            permanent=False,
+            base_seconds=BASE,
+            max_seconds=CAP,
+            retry_after_seconds=0.25,
+        )
+        assert result.outcome == "pending"
+    with get_session_factory()() as session:
+        stored = session.get(Job, job.id)
+        assert stored is not None
+        remaining = session.execute(
+            select(func.extract("epoch", stored.run_at - func.now()))
+        ).scalar_one()
+        assert 0.1 < float(remaining) <= 0.3
+
+
+def test_priority_aging_promotes_old_low_priority_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.queue.get_settings",
+        lambda: Settings(priority_age_seconds=1.0, priority_age_cap=9),
+    )
+    with get_session_factory()() as session:
+        old_low = make_job(session, priority=1)
+        session.execute(
+            update(Job)
+            .where(Job.id == old_low.id)
+            .values(created_at=datetime.now(UTC) - timedelta(seconds=30))
+        )
+        new_high = make_job(session, priority=9)
+    with get_session_factory()() as session:
+        claimed = claim_one(session, "worker-a", 30)
+        assert claimed is not None
+        assert claimed.id == old_low.id
+        assert claimed.priority == 1
+    assert new_high is not None
