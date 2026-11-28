@@ -178,7 +178,7 @@ Runs the expired-lease recovery pass immediately and returns counts:
 | `noop` | anything | Succeeds immediately. |
 | `sleep` | `{"seconds": 0-120}` | Sleeps; useful for kill and drain tests. |
 | `always_fail` | `{"message": "..."}` | Permanent failure for dead-letter demos. |
-| `partner_call` | `{"account": "...", "amount": 10}` | Calls the mock partner with `job.id` as its idempotency key. |
+| `partner_call` | `{"account": "...", "amount": 10}` | Calls the standalone mock partner `/v1/deliver` with `job.id` as the `Idempotency-Key` header. |
 
 Handlers may raise `PermanentJobError` to skip retries or `TransientJobError`
 to retry. A transient error may carry `retry_after_seconds`, parsed from the

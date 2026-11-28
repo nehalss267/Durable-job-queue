@@ -88,38 +88,49 @@ def configure_partner(
     min_latency_ms: int = 0,
     max_latency_ms: int = 0,
 ) -> None:
-    response = httpx.post(
-        f"{url}/_config",
-        json={
-            "failure_rate": failure_rate,
-            "min_latency_ms": min_latency_ms,
-            "max_latency_ms": max_latency_ms,
-        },
-        timeout=5,
-    )
-    response.raise_for_status()
+    from mock_partner_api import app as partner_module
+
+    partner_module.P_RATE_LIMIT = 0.0
+    partner_module.P_ERROR_BEFORE = failure_rate
+    partner_module.P_ERROR_AFTER = 0.0
+    partner_module.P_HANG_AFTER = 0.0
+    partner_module.P_SLOW = 1.0 if max(min_latency_ms, max_latency_ms) >= 300 else 0.0
 
 
 def reset_partner(url: str) -> None:
-    httpx.post(f"{url}/_reset", timeout=5).raise_for_status()
+    configure_partner(url, failure_rate=0.0)
+    httpx.post(f"{url}/admin/reset", timeout=5).raise_for_status()
 
 
 def received_for(url: str, key: str) -> dict[str, Any] | None:
-    response = httpx.get(f"{url}/_received/{key}", timeout=5)
+    response = httpx.get(f"{url}/audit/jobs/{key}", timeout=5)
     if response.status_code == 404:
         return None
     response.raise_for_status()
     payload = response.json()
     assert isinstance(payload, dict)
-    return payload
+    effects = int(payload["effects"])
+    return {
+        "job_id": str(payload["job_id"]),
+        "idempotency_key": key,
+        "effects": effects,
+        "calls": effects,
+        "accepted": effects,
+    }
 
 
 def received_all(url: str) -> dict[str, Any]:
-    response = httpx.get(f"{url}/_received", timeout=10)
+    response = httpx.get(f"{url}/audit", timeout=10)
     response.raise_for_status()
     payload = response.json()
     assert isinstance(payload, dict)
-    return payload
+    return {
+        "requests": int(payload["requests"]),
+        "outcomes": payload["outcomes"],
+        "unique_keys": int(payload["distinct_jobs"]),
+        "total_calls": int(payload["total_effects"]),
+        "deduplicated_by_key": int(payload["deduplicated_by_key"]),
+    }
 
 
 class WorkerProcess:

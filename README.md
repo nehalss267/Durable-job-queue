@@ -19,7 +19,7 @@ That starts:
 | --- | --- | --- |
 | `api` | http://localhost:8000 | FastAPI and OpenAPI docs at `/docs` |
 | `worker` | - | Job worker; add replicas with `docker compose up --scale worker=3` |
-| `partner` | http://localhost:8001 | Mock flaky partner |
+| `partner` | http://localhost:9000 | Standalone flaky mock partner |
 | `db` | `localhost:5432` | Postgres 15 (`queue`/`queue`, database `queue`) |
 | `migrate` | - | One-shot `alembic upgrade head` |
 
@@ -41,20 +41,19 @@ curl -sS http://localhost:8000/jobs/<id>
 curl -sS http://localhost:8000/stats
 ```
 
-Call the mock partner. It fails randomly by default.
+Call the standalone mock partner. It fails randomly by default; tune it with the
+`MOCK_P_*` environment variables in `backend/docker-compose.yml`.
 
 ```bash
 curl -sS -X POST http://localhost:8000/jobs \
   -H 'Content-Type: application/json' \
   -d '{"name":"partner_call","payload":{"account":"acct-1","amount":10},"max_attempts":10}'
 
-curl -sS http://localhost:8001/_received
-curl -sS -X POST http://localhost:8001/_config \
-  -H 'Content-Type: application/json' \
-  -d '{"failure_rate":0,"min_latency_ms":0,"max_latency_ms":0}'
+curl -sS http://localhost:9000/audit
+curl -sS http://localhost:9000/audit/jobs/<job-id>
 ```
 
-`_received` lists every call the partner got, keyed by queue job id. Tests use it to check delivery.
+`/audit` reports effects actually performed; tests use it to compare delivery claims with reality.
 
 ## HTTP API
 
@@ -112,7 +111,7 @@ requests create two jobs.
 | `noop` | anything | Succeeds immediately. |
 | `sleep` | `{"seconds": 0-120}` | Sleeps; useful for kill and drain tests. |
 | `always_fail` | `{"message": "..."}` | Permanent failure for dead-letter demos. |
-| `partner_call` | `{"account": "...", "amount": 10}` | Calls the mock partner `/charge` with `job.id` as the idempotency key. |
+| `partner_call` | `{"account": "...", "amount": 10}` | Calls the mock partner `/v1/deliver` with `job.id` as the `Idempotency-Key` header. |
 
 Add a handler with `@register("name")` in `app/handlers/`. Raise `TransientJobError` for retryable failures and `PermanentJobError` for failures that cannot succeed. Other exceptions are treated as transient.
 
@@ -123,7 +122,7 @@ Settings come from environment variables. See `.env.example`; Compose passes the
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgresql+psycopg://queue:queue@localhost:5432/queue` | SQLAlchemy URL |
-| `PARTNER_API_URL` | `http://localhost:8001` | Partner base URL |
+| `PARTNER_API_URL` | `http://localhost:9000` | Partner base URL |
 | `PARTNER_TIMEOUT_SECONDS` | `10` | Per-request HTTP timeout |
 | `DEFAULT_MAX_ATTEMPTS` | `5` | Used when a submission omits `max_attempts` |
 | `RETRY_BASE_SECONDS` | `2` | Backoff base |
@@ -146,7 +145,7 @@ Settings come from environment variables. See `.env.example`; Compose passes the
 | `STATS_THROUGHPUT_WINDOW_MINUTES` | `5` | Recent succeeded/failed window |
 | `LOG_LEVEL` | `INFO` | JSON logs to stdout |
 
-Mock partner settings are `PARTNER_FAILURE_RATE` (default `0.3`), `PARTNER_MIN_LATENCY_MS` (`150`), `PARTNER_MAX_LATENCY_MS` (`1200`) and `PARTNER_ALLOW_CONFIG` (`true`).
+The standalone mock partner reads `MOCK_SEED`, `MOCK_P_RATE_LIMIT`, `MOCK_P_ERROR_BEFORE`, `MOCK_P_ERROR_AFTER`, `MOCK_P_HANG_AFTER`, `MOCK_P_SLOW`, `MOCK_HANG_SECONDS` and `MOCK_EFFECTS_FILE`. See `mock_partner_api/README.md`.
 
 ## Local development
 
@@ -158,11 +157,12 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate
 # POSIX:   source .venv/bin/activate
 pip install -e ".[dev]"
+pip install -r mock_partner_api/requirements.txt
 
 alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 python -m app.worker
-uvicorn app.mock_partner.main:app --port 8001
+uvicorn app:app --app-dir mock_partner_api --port 9000
 ```
 
 ## Checks

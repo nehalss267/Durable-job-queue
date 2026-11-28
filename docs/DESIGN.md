@@ -166,10 +166,11 @@ UTC-normalised `run_at`, then hashed into `jobs.request_hash`.
 - Different keys: create different jobs.
 - No key: no deduplication.
 
-The partner adapter sends `job.id` as the partner idempotency key. The mock
-partner stores one receipt per key: an accepted receipt is replayed without a new
-attempt, while a rejected receipt may be replaced by a later attempt. Exactly-once
-side effects still depend on the receiving system honouring the key.
+The partner adapter sends `job.id` as the `Idempotency-Key` header on
+`POST /v1/deliver`. The standalone mock partner deduplicates side effects by that
+header: an accepted effect is replayed without a second effect, while a rejected
+call may be retried under the same key. Exactly-once side effects still depend on
+the receiving system honouring the key.
 
 ## 10. Stats and operational visibility
 

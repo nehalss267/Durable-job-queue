@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 import uvicorn
 
-from tests.support import configure_partner, free_port, repo_root
+from tests.support import configure_partner, free_port, repo_root, reset_partner
 
 if TYPE_CHECKING:
     from fastapi.testclient import TestClient
@@ -21,7 +23,15 @@ DEFAULT_DATABASE_URL = "postgresql+psycopg://queue:queue@localhost:5432/queue_te
 def pytest_configure(config: pytest.Config) -> None:
     database_url = os.environ.get("TEST_DATABASE_URL") or DEFAULT_DATABASE_URL
     os.environ["DATABASE_URL"] = database_url
+    os.environ["MOCK_EFFECTS_FILE"] = str(
+        Path(tempfile.mkdtemp(prefix="mock-partner-")) / "effects.jsonl"
+    )
     defaults = {
+        "MOCK_P_RATE_LIMIT": "0",
+        "MOCK_P_ERROR_BEFORE": "0",
+        "MOCK_P_ERROR_AFTER": "0",
+        "MOCK_P_HANG_AFTER": "0",
+        "MOCK_P_SLOW": "0",
         "RETRY_BASE_SECONDS": "0.05",
         "RETRY_MAX_SECONDS": "0.5",
         "WORKER_LEASE_SECONDS": "2",
@@ -30,7 +40,6 @@ def pytest_configure(config: pytest.Config) -> None:
         "WORKER_REAP_INTERVAL_SECONDS": "0.5",
         "WORKER_TIMEOUT_SECONDS": "30",
         "WORKER_SHUTDOWN_GRACE_SECONDS": "5",
-        "PARTNER_ALLOW_CONFIG": "true",
         "PARTNER_API_URL": "http://127.0.0.1:1",
         "LOG_LEVEL": "WARNING",
     }
@@ -112,7 +121,7 @@ def client() -> Iterator[TestClient]:
 
 @pytest.fixture(scope="session")
 def partner_server() -> Iterator[str]:
-    from app.mock_partner.main import app as partner_app
+    from mock_partner_api.app import app as partner_app
 
     port = free_port()
     config = uvicorn.Config(
@@ -129,7 +138,7 @@ def partner_server() -> Iterator[str]:
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         try:
-            response = httpx.get(f"{url}/_health", timeout=0.5)
+            response = httpx.get(f"{url}/health", timeout=0.5)
             if response.status_code == 200:
                 break
         except httpx.HTTPError:
@@ -144,6 +153,6 @@ def partner_server() -> Iterator[str]:
 @pytest.fixture
 def partner(partner_server: str) -> Iterator[str]:
     """Partner with failures disabled. Tests enable them when needed."""
-    httpx.post(f"{partner_server}/_reset", timeout=5).raise_for_status()
-    configure_partner(partner_server, failure_rate=0.0, min_latency_ms=0, max_latency_ms=0)
+    reset_partner(partner_server)
+    configure_partner(partner_server, failure_rate=0.0)
     yield partner_server

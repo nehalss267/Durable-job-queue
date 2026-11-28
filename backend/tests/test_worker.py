@@ -119,8 +119,8 @@ def test_transient_failures_retry_until_success(client: TestClient, partner: str
 
     record = received_for(partner, job_id)
     assert record is not None
-    assert record["attempts"] >= 2
-    assert record["accepted"] == 1
+    assert attempts_of(job_id) >= 2
+    assert record["effects"] == 1
 
 
 def test_dead_letter_is_kept_and_can_be_retried(client: TestClient, partner: str) -> None:
@@ -142,7 +142,7 @@ def test_dead_letter_is_kept_and_can_be_retried(client: TestClient, partner: str
     failed = client.get(f"/jobs/{job_id}").json()
     assert failed["status"] == "failed"
     assert failed["attempts"] == 2
-    assert "partner API returned 503" in (failed["last_error"] or "")
+    assert "partner API returned 500" in (failed["last_error"] or "")
     assert failed["finished_at"] is not None
 
     configure_partner(partner, failure_rate=0.0)
@@ -161,8 +161,8 @@ def test_dead_letter_is_kept_and_can_be_retried(client: TestClient, partner: str
 
     record = received_for(partner, job_id)
     assert record is not None
-    assert record["attempts"] >= 3
-    assert record["accepted"] == 1
+    assert attempts_of(job_id) >= 3
+    assert record["effects"] == 1
 
 
 def test_killing_a_worker_mid_job_loses_nothing(client: TestClient, partner: str) -> None:

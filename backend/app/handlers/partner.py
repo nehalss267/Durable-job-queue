@@ -18,30 +18,23 @@ from app.models import Job
 def partner_call(job: Job, ctx: HandlerContext) -> dict[str, Any]:
     """Call the flaky partner API.
 
-    The job id is sent as the partner idempotency key. The queue itself is
-    at-least-once, so the partner (or an adapter) must dedupe on that key if
-    duplicate side effects are unacceptable.
+    The job id is sent as the ``Idempotency-Key`` header and in the delivery
+    body. The queue itself is at-least-once, so the partner dedupes on that key.
     """
     account = job.payload.get("account")
     if not isinstance(account, str) or not account:
         raise PermanentJobError("payload.account must be a non-empty string")
-    amount = job.payload.get("amount", 1)
-    if isinstance(amount, bool) or not isinstance(amount, int | float):
-        raise PermanentJobError("payload.amount must be a number")
 
-    body: dict[str, Any] = {
-        "idempotency_key": str(job.id),
-        "account": account,
-        "amount": float(amount),
-        "attempt": job.attempts,
-    }
-    metadata = job.payload.get("metadata")
-    if isinstance(metadata, dict):
-        body["metadata"] = metadata
+    job_id = str(job.id)
+    body: dict[str, Any] = {"job_id": job_id, "payload": dict(job.payload)}
 
-    url = f"{ctx.settings.partner_api_url.rstrip('/')}/charge"
+    url = f"{ctx.settings.partner_api_url.rstrip('/')}/v1/deliver"
     try:
-        response = ctx.http.post(url, json=body)
+        response = ctx.http.post(
+            url,
+            json=body,
+            headers={"Idempotency-Key": job_id},
+        )
     except httpx.HTTPError as exc:
         raise TransientJobError(f"partner API request failed: {exc}") from exc
 

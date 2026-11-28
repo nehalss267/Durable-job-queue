@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=10, ge=1)
     db_max_overflow: int = Field(default=20, ge=0)
 
-    partner_api_url: str = "http://localhost:8001"
+    partner_api_url: str = "http://localhost:9000"
     partner_timeout_seconds: float = Field(default=10.0, gt=0)
 
     default_max_attempts: int = Field(default=5, ge=1, le=100)

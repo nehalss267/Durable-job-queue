@@ -1,7 +1,7 @@
 x-app-environment: &app-environment
   DATABASE_URL: postgresql+psycopg://queue:queue@db:5432/queue
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
-  PARTNER_API_URL: http://partner:8001
+  PARTNER_API_URL: http://partner:9000
   PARTNER_TIMEOUT_SECONDS: ${PARTNER_TIMEOUT_SECONDS:-10}
   DEFAULT_MAX_ATTEMPTS: ${DEFAULT_MAX_ATTEMPTS:-5}
   RETRY_BASE_SECONDS: ${RETRY_BASE_SECONDS:-2}
@@ -96,27 +96,28 @@ services:
     stop_grace_period: 30s
 
   partner:
-    <<: *app-build
-    command:
-      ["uvicorn", "app.mock_partner.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    build: ./mock_partner_api
+    image: pg-job-queue-mock-partner:local
     environment:
-      <<: *app-environment
-      PARTNER_FAILURE_RATE: ${PARTNER_FAILURE_RATE:-0.3}
-      PARTNER_MIN_LATENCY_MS: ${PARTNER_MIN_LATENCY_MS:-150}
-      PARTNER_MAX_LATENCY_MS: ${PARTNER_MAX_LATENCY_MS:-1200}
-      PARTNER_ALLOW_CONFIG: ${PARTNER_ALLOW_CONFIG:-true}
+      MOCK_SEED: ${MOCK_SEED:-1}
+      MOCK_P_RATE_LIMIT: ${MOCK_P_RATE_LIMIT:-0.08}
+      MOCK_P_ERROR_BEFORE: ${MOCK_P_ERROR_BEFORE:-0.05}
+      MOCK_P_ERROR_AFTER: ${MOCK_P_ERROR_AFTER:-0.04}
+      MOCK_P_HANG_AFTER: ${MOCK_P_HANG_AFTER:-0.05}
+      MOCK_P_SLOW: ${MOCK_P_SLOW:-0.10}
+      MOCK_HANG_SECONDS: ${MOCK_HANG_SECONDS:-30}
+      MOCK_EFFECTS_FILE: /data/effects.jsonl
     ports:
-      - "${PARTNER_PORT:-8001}:8001"
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
+      - "${PARTNER_PORT:-9000}:9000"
+    volumes:
+      - partner-data:/data
     healthcheck:
       test:
         [
           "CMD",
           "python",
           "-c",
-          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/_health', timeout=3).status == 200 else 1)",
+          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=3).status == 200 else 1)",
         ]
       interval: 5s
       timeout: 5s
@@ -125,3 +126,5 @@ services:
 
 volumes:
   queue-data:
+  partner-data:
+
