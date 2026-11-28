@@ -13,14 +13,16 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import get_session
 from app.handlers import HANDLERS
-from app.models import Job, JobStatus, Worker
+from app.models import Job, JobAttempt, JobStatus, OperatorAction, Worker
 from app.queue import reap_expired_leases, retry_delay_seconds
 from app.schemas import (
     BacklogStats,
+    JobAttemptRead,
     JobCreate,
     JobList,
     JobRead,
     LeaseStats,
+    RetryRequest,
     StatsResponse,
     StatusCounts,
     ThroughputStats,
@@ -31,6 +33,17 @@ from app.schemas import (
 router = APIRouter()
 
 SessionDep = Annotated[Session, Depends(get_session)]
+
+
+def require_operator_key(
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> None:
+    """Protect operator routes when an API key is configured."""
+    expected = get_settings().operator_api_key
+    if expected and x_api_key != expected:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="operator key required"
+        )
 
 
 def _fetch_by_idempotency_key(session: Session, key: str) -> Job | None:
@@ -58,6 +71,7 @@ def create_job(
             detail="Idempotency-Key header and body.idempotency_key disagree",
         )
     key = body.idempotency_key or header_key or None
+    fingerprint = body.fingerprint()
 
     if key is None:
         job = Job(
@@ -69,6 +83,7 @@ def create_job(
             attempts=0,
             max_attempts=body.max_attempts or settings.default_max_attempts,
             idempotency_key=None,
+            request_hash=fingerprint,
         )
         session.add(job)
         session.commit()
@@ -78,6 +93,11 @@ def create_job(
     for attempt in range(3):
         existing = _fetch_by_idempotency_key(session, key)
         if existing is not None:
+            if existing.request_hash is not None and existing.request_hash != fingerprint:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="idempotency key was used with a different request body",
+                )
             response.status_code = status.HTTP_200_OK
             response.headers["Idempotent-Replayed"] = "true"
             return JobRead.model_validate(existing)
@@ -91,6 +111,7 @@ def create_job(
             attempts=0,
             max_attempts=body.max_attempts or settings.default_max_attempts,
             idempotency_key=key,
+            request_hash=fingerprint,
         )
         session.add(job)
         try:
@@ -100,6 +121,11 @@ def create_job(
             if attempt == 2:
                 existing = _fetch_by_idempotency_key(session, key)
                 if existing is not None:
+                    if existing.request_hash is not None and existing.request_hash != fingerprint:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="idempotency key was used with a different request body",
+                        ) from None
                     response.status_code = status.HTTP_200_OK
                     response.headers["Idempotent-Replayed"] = "true"
                     return JobRead.model_validate(existing)
@@ -154,9 +180,40 @@ def get_job(job_id: uuid.UUID, session: SessionDep) -> JobRead:
     return JobRead.model_validate(job)
 
 
-@router.post("/jobs/{job_id}/retry", response_model=JobRead, status_code=status.HTTP_202_ACCEPTED)
-def retry_failed_job(job_id: uuid.UUID, session: SessionDep) -> JobRead:
-    """Manually re-queue a dead-lettered job (status ``failed``)."""
+@router.get(
+    "/jobs/{job_id}/attempts",
+    response_model=list[JobAttemptRead],
+    dependencies=[Depends(require_operator_key)],
+)
+def list_job_attempts(job_id: uuid.UUID, session: SessionDep) -> list[JobAttemptRead]:
+    """Return the durable per-attempt history for one job."""
+    if session.get(Job, job_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job not found")
+    rows = (
+        session.execute(
+            select(JobAttempt)
+            .where(JobAttempt.job_id == job_id)
+            .order_by(JobAttempt.attempt_number)
+        )
+        .scalars()
+        .all()
+    )
+    return [JobAttemptRead.model_validate(row) for row in rows]
+
+
+@router.post(
+    "/jobs/{job_id}/retry",
+    response_model=JobRead,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_operator_key)],
+)
+def retry_failed_job(
+    job_id: uuid.UUID,
+    session: SessionDep,
+    body: RetryRequest | None = None,
+    operator: Annotated[str | None, Header(alias="X-Operator")] = None,
+) -> JobRead:
+    """Manually re-queue a dead-lettered job and record an audit action."""
     stmt = select(Job).where(Job.id == job_id).with_for_update()
     job = session.execute(stmt).scalar_one_or_none()
     if job is None:
@@ -166,15 +223,27 @@ def retry_failed_job(job_id: uuid.UUID, session: SessionDep) -> JobRead:
             status_code=status.HTTP_409_CONFLICT,
             detail=f"only failed jobs can be retried (current status: {job.status})",
         )
+    operator_name = (operator or "").strip() or "anonymous"
+    reason = body.reason if body is not None else None
     job.status = JobStatus.pending.value
-    job.attempts = 0
+    job.manual_retries += 1
     job.run_at = datetime.now(UTC)
+    job.last_error = None
+    job.result = None
     job.locked_by = None
     job.lock_token = None
     job.locked_at = None
     job.lease_expires_at = None
     job.finished_at = None
     job.updated_at = datetime.now(UTC)
+    session.add(
+        OperatorAction(
+            job_id=job_id,
+            action="manual_retry",
+            reason=reason,
+            operator=operator_name,
+        )
+    )
     session.commit()
     session.refresh(job)
     return JobRead.model_validate(job)
@@ -187,7 +256,8 @@ def list_job_types() -> dict[str, list[str]]:
 
 @router.get("/stats", response_model=StatsResponse)
 def get_stats(session: SessionDep) -> StatsResponse:
-    """Operator dashboard data: backlog, leases, workers, recent throughput."""
+    """Operator dashboard data from one repeatable-read snapshot."""
+    session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
     settings = get_settings()
     now = datetime.now(UTC)
 
@@ -328,7 +398,11 @@ def healthz(session: SessionDep) -> dict[str, str]:
     return {"status": "ok"}
 
 
-@router.post("/maintenance/reap", status_code=status.HTTP_200_OK)
+@router.post(
+    "/maintenance/reap",
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_operator_key)],
+)
 def force_reap(session: SessionDep) -> dict[str, int]:
     """Run the lease reaper now (workers do this automatically)."""
     result = reap_expired_leases(session)

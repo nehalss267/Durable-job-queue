@@ -3,7 +3,14 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select, update
+
+from app.config import Settings
+from app.db import get_session_factory
+from app.models import Job, JobStatus, OperatorAction
+from app.queue import claim_one, complete_job, fail_job
 
 
 def test_submit_and_fetch_job(client: TestClient) -> None:
@@ -133,3 +140,101 @@ def test_job_types_and_health(client: TestClient) -> None:
     health = client.get("/healthz")
     assert health.status_code == 200
     assert health.json() == {"status": "ok"}
+
+
+def test_attempt_history_is_exposed(client: TestClient) -> None:
+    job_id = client.post("/jobs", json={"name": "noop"}).json()["id"]
+    parsed_id = uuid.UUID(job_id)
+    with get_session_factory()() as session:
+        claimed = claim_one(session, "test-worker", 30)
+        assert claimed is not None
+        token = claimed.lock_token
+        assert token is not None
+        fail_job(
+            session,
+            job_id=parsed_id,
+            attempts=claimed.attempts,
+            max_attempts=claimed.max_attempts,
+            lock_token=token,
+            error="boom",
+            permanent=False,
+            base_seconds=0,
+            max_seconds=0,
+        )
+        session.execute(
+            update(Job)
+            .where(Job.id == parsed_id)
+            .values(run_at=datetime.now(UTC) - timedelta(seconds=1))
+        )
+        session.commit()
+    with get_session_factory()() as session:
+        claimed = claim_one(session, "test-worker", 30)
+        assert claimed is not None
+        token = claimed.lock_token
+        assert token is not None
+        assert complete_job(session, parsed_id, token, {"ok": True}) is True
+
+    response = client.get(f"/jobs/{job_id}/attempts")
+    assert response.status_code == 200, response.text
+    attempts = response.json()
+    assert [row["attempt_number"] for row in attempts] == [1, 2]
+    assert [row["outcome"] for row in attempts] == ["retryable_failure", "succeeded"]
+    assert attempts[0]["worker_id"] == "test-worker"
+    assert "lock_token" not in attempts[0]
+
+
+def test_manual_retry_keeps_attempts_and_writes_audit(client: TestClient) -> None:
+    job_id = client.post("/jobs", json={"name": "noop"}).json()["id"]
+    parsed_id = uuid.UUID(job_id)
+    with get_session_factory()() as session:
+        claimed = claim_one(session, "test-worker", 30)
+        assert claimed is not None
+        token = claimed.lock_token
+        assert token is not None
+        failed = fail_job(
+            session,
+            job_id=parsed_id,
+            attempts=claimed.attempts,
+            max_attempts=1,
+            lock_token=token,
+            error="dead",
+            permanent=True,
+            base_seconds=0,
+            max_seconds=0,
+        )
+        assert failed.outcome == "failed"
+
+    response = client.post(
+        f"/jobs/{job_id}/retry",
+        json={"reason": "credentials rotated"},
+        headers={"X-Operator": "alice"},
+    )
+    assert response.status_code == 202, response.text
+    with get_session_factory()() as session:
+        job = session.get(Job, parsed_id)
+        assert job is not None
+        assert job.status == JobStatus.pending.value
+        assert job.attempts == 1
+        assert job.manual_retries == 1
+        assert job.last_error is None
+        assert job.result is None
+        action = session.scalar(select(OperatorAction).where(OperatorAction.job_id == parsed_id))
+        assert action is not None
+        assert action.reason == "credentials rotated"
+        assert action.operator == "alice"
+
+
+def test_operator_routes_require_configured_key(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.api.get_settings", lambda: Settings(operator_api_key="secret"))
+    job_id = client.post("/jobs", json={"name": "noop"}).json()["id"]
+    assert client.get(f"/jobs/{job_id}/attempts").status_code == 401
+    assert client.post(f"/jobs/{job_id}/retry").status_code == 401
+    assert client.post("/maintenance/reap", headers={"X-API-Key": "secret"}).status_code == 200
+
+
+def test_payload_size_is_limited(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.schemas.get_settings", lambda: Settings(max_payload_bytes=10))
+    response = client.post("/jobs", json={"name": "noop", "payload": {"x": "a" * 50}})
+    assert response.status_code == 422
