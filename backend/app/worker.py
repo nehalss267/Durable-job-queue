@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -17,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import Settings, get_settings
 from app.db import get_session_factory
-from app.handlers import HandlerContext, PermanentJobError, get_handler
+from app.handlers import HandlerContext, PermanentJobError, TransientJobError, get_handler
 from app.logging import configure_logging
 from app.models import Job
 from app.queue import (
@@ -188,9 +189,21 @@ class WorkerRuntime:
                     job,
                     HandlerContext(settings=self.settings, http=http),
                 )
+            encoded = json.dumps(
+                result, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode()
+            if len(encoded) > self.settings.max_result_bytes:
+                raise PermanentJobError("handler result exceeds the configured size limit")
             self._complete(inflight, result)
         except PermanentJobError as exc:
             self._fail(inflight, f"permanent: {exc}", permanent=True)
+        except TransientJobError as exc:
+            self._fail(
+                inflight,
+                f"transient: {exc}",
+                permanent=False,
+                retry_after_seconds=exc.retry_after_seconds,
+            )
         except Exception as exc:
             self.log.exception(
                 "job failed",
@@ -231,7 +244,14 @@ class WorkerRuntime:
                 extra={"job_id": str(inflight.job_id), "job_name": inflight.job_name},
             )
 
-    def _fail(self, inflight: InFlight, error: str, *, permanent: bool) -> None:
+    def _fail(
+        self,
+        inflight: InFlight,
+        error: str,
+        *,
+        permanent: bool,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         try:
             with get_session_factory()() as session:
                 result = fail_job(
@@ -244,6 +264,7 @@ class WorkerRuntime:
                     permanent=permanent,
                     base_seconds=self.settings.retry_base_seconds,
                     max_seconds=self.settings.retry_max_seconds,
+                    retry_after_seconds=retry_after_seconds,
                 )
         except SQLAlchemyError:
             self.log.exception(
@@ -251,7 +272,7 @@ class WorkerRuntime:
                 extra={"job_id": str(inflight.job_id)},
             )
             return
-        level = logging.WARNING if result.outcome == "retry" else logging.ERROR
+        level = logging.WARNING if result.outcome == "pending" else logging.ERROR
         self.log.log(
             level,
             "job attempt failed",

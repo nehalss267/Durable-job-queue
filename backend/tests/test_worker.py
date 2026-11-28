@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import sys
 import time
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import TYPE_CHECKING
 
 import pytest
 
+from app.handlers.registry import TransientJobError, parse_retry_after
 from tests.support import (
     WorkerProcess,
     configure_partner,
@@ -117,7 +120,7 @@ def test_transient_failures_retry_until_success(client: TestClient, partner: str
     record = received_for(partner, job_id)
     assert record is not None
     assert record["attempts"] >= 2
-    assert record["accepted"] >= 1
+    assert record["accepted"] == 1
 
 
 def test_dead_letter_is_kept_and_can_be_retried(client: TestClient, partner: str) -> None:
@@ -146,7 +149,7 @@ def test_dead_letter_is_kept_and_can_be_retried(client: TestClient, partner: str
     retry = client.post(f"/jobs/{job_id}/retry")
     assert retry.status_code == 202, retry.text
     assert retry.json()["status"] == "pending"
-    assert retry.json()["attempts"] == 0
+    assert retry.json()["attempts"] == 2
 
     worker2 = WorkerProcess(partner_url=partner, concurrency=1)
     try:
@@ -158,7 +161,8 @@ def test_dead_letter_is_kept_and_can_be_retried(client: TestClient, partner: str
 
     record = received_for(partner, job_id)
     assert record is not None
-    assert record["calls"] >= 3
+    assert record["attempts"] >= 3
+    assert record["accepted"] == 1
 
 
 def test_killing_a_worker_mid_job_loses_nothing(client: TestClient, partner: str) -> None:
@@ -222,3 +226,20 @@ def test_graceful_shutdown_drains_in_flight_jobs(client: TestClient, partner: st
             item.kill()
 
     assert status_of(job_id) == "succeeded"
+
+
+def test_parse_retry_after_seconds_and_http_date() -> None:
+    assert parse_retry_after("7") == 7.0
+    assert parse_retry_after("-3") == 0.0
+    assert parse_retry_after("not-a-date") is None
+    now = datetime.now(UTC)
+    header = format_datetime(now + timedelta(seconds=12))
+    parsed = parse_retry_after(header, now=now)
+    assert parsed is not None
+    assert 11.0 <= parsed <= 12.0
+
+
+def test_transient_error_carries_retry_after() -> None:
+    error = TransientJobError("slow down", retry_after_seconds=4.0)
+    assert str(error) == "slow down"
+    assert error.retry_after_seconds == 4.0

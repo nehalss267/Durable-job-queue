@@ -10,14 +10,14 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import case, func, null, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.models import Job, JobStatus, Worker
+from app.config import get_settings
+from app.models import Job, JobAttempt, JobStatus, Worker
 
 
 @dataclass(frozen=True)
@@ -33,17 +33,29 @@ class FailResult:
     max_attempts: int
 
 
+def _token_hash(token: uuid.UUID) -> str:
+    return hashlib.sha256(str(token).encode()).hexdigest()
+
+
 def claim_one(session: Session, worker_id: str, lease_seconds: float) -> Job | None:
     """Atomically claim the highest-priority ready job, or return ``None``.
 
-    Priority is higher-is-first. Ties are broken by ``run_at`` then ``id`` so
-    ordering is deterministic and starvation is bounded by priorities.
+    Priority is higher-is-first with bounded aging: a job gains one effective
+    priority point per configured age window, up to a configured cap. Ties are
+    broken by ``run_at`` then ``id`` so ordering is deterministic.
     """
+    settings = get_settings()
     token = uuid.uuid4()
+    age_seconds = func.extract("epoch", func.now() - Job.created_at)
+    age_boost = func.least(
+        func.floor(age_seconds / settings.priority_age_seconds),
+        settings.priority_age_cap,
+    )
+    effective_priority = Job.priority + age_boost
     candidate = (
         select(Job.id)
         .where(Job.status == JobStatus.pending.value, Job.run_at <= func.now())
-        .order_by(Job.priority.desc(), Job.run_at.asc(), Job.id.asc())
+        .order_by(effective_priority.desc(), Job.run_at.asc(), Job.id.asc())
         .limit(1)
         .with_for_update(skip_locked=True)
         .cte("candidate")
@@ -64,6 +76,17 @@ def claim_one(session: Session, worker_id: str, lease_seconds: float) -> Job | N
         .returning(Job)
     )
     job = session.execute(stmt).scalar_one_or_none()
+    if job is not None:
+        session.add(
+            JobAttempt(
+                job_id=job.id,
+                attempt_number=job.attempts,
+                worker_id=worker_id,
+                lease_token_hash=_token_hash(token),
+                started_at=func.now(),
+                outcome="running",
+            )
+        )
     session.commit()
     return job
 
@@ -75,6 +98,13 @@ def complete_job(
     result: dict[str, Any],
 ) -> bool:
     """Mark a job succeeded. Returns False if the lease was already lost."""
+    attempt_number = session.scalar(
+        select(Job.attempts).where(
+            Job.id == job_id,
+            Job.lock_token == lock_token,
+            Job.status == JobStatus.running.value,
+        )
+    )
     stmt = (
         update(Job)
         .where(
@@ -96,23 +126,39 @@ def complete_job(
         .returning(Job.id)
     )
     updated = session.execute(stmt).scalar_one_or_none()
+    if updated is not None and attempt_number is not None:
+        session.execute(
+            update(JobAttempt)
+            .where(
+                JobAttempt.job_id == job_id,
+                JobAttempt.attempt_number == attempt_number,
+            )
+            .values(
+                outcome="succeeded",
+                finished_at=func.now(),
+                result_summary=result,
+                error_code=null(),
+                error_message=null(),
+            )
+        )
     session.commit()
     return updated is not None
 
 
 def retry_delay_seconds(attempt: int, base_seconds: float, max_seconds: float, token: str) -> float:
-    """Exponential backoff, capped, with deterministic 50-100% jitter.
+    """Exponential backoff capped before additive, deterministic jitter.
 
-    Deterministic jitter keeps tests reproducible while still spreading retries
-    of jobs that failed in the same batch.
+    The exponential delay is capped at ``max_seconds`` first. Jitter then adds
+    0-100% of that delay, capped again so the final value never exceeds
+    ``max_seconds``. The floor is therefore the backoff itself, never a
+    fraction of it.
     """
     if base_seconds <= 0:
         return 0.0
     raw: float = min(max_seconds, base_seconds * (2.0 ** max(0, attempt - 1)))
     digest = hashlib.blake2b(f"{token}:{attempt}".encode(), digest_size=4).digest()
     fraction: float = float(int.from_bytes(digest, "big")) / 2**32
-    jitter: float = 0.5 + 0.5 * fraction
-    return raw * jitter
+    return min(max_seconds, raw * (1.0 + fraction))
 
 
 def fail_job(
@@ -126,22 +172,37 @@ def fail_job(
     permanent: bool,
     base_seconds: float,
     max_seconds: float,
+    retry_after_seconds: float | None = None,
 ) -> FailResult:
     """Record a failed attempt and either schedule a retry or dead-letter.
 
-    ``permanent`` failures (bad payload, unknown job type) skip retries. Any
-    job that exhausts ``max_attempts`` stays in the table with status
-    ``failed``: it is the dead-letter queue, inspectable and manually retryable.
+    ``permanent`` failures skip retries. A valid ``Retry-After`` delay overrides
+    exponential backoff for transient failures. Any job that exhausts
+    ``max_attempts`` stays in the table with status ``failed``: it is the
+    dead-letter queue, inspectable and manually retryable.
     """
+    settings = get_settings()
     exhausted = permanent or attempts >= max_attempts
-    now = datetime.now(UTC)
     status = JobStatus.failed.value if exhausted else JobStatus.pending.value
-    finished_at: datetime | None = now
-    run_at = now
-    if not exhausted:
-        delay = retry_delay_seconds(attempts, base_seconds, max_seconds, str(job_id))
-        run_at = now + timedelta(seconds=delay)
-        finished_at = None
+    values: dict[str, Any] = {
+        "status": status,
+        "last_error": error[: settings.max_error_chars],
+        "updated_at": func.now(),
+        "locked_by": null(),
+        "lock_token": null(),
+        "locked_at": null(),
+        "lease_expires_at": null(),
+    }
+    if exhausted:
+        values["run_at"] = Job.run_at
+        values["finished_at"] = func.now()
+    else:
+        if retry_after_seconds is not None:
+            delay = min(max_seconds, max(0.0, retry_after_seconds))
+        else:
+            delay = retry_delay_seconds(attempts, base_seconds, max_seconds, str(job_id))
+        values["run_at"] = func.now() + func.make_interval(0, 0, 0, 0, 0, 0, delay)
+        values["finished_at"] = null()
 
     stmt = (
         update(Job)
@@ -150,20 +211,24 @@ def fail_job(
             Job.lock_token == lock_token,
             Job.status == JobStatus.running.value,
         )
-        .values(
-            status=status,
-            run_at=run_at,
-            last_error=error[:4000],
-            finished_at=finished_at,
-            updated_at=func.now(),
-            locked_by=null(),
-            lock_token=null(),
-            locked_at=null(),
-            lease_expires_at=null(),
-        )
+        .values(**values)
         .returning(Job.id)
     )
     updated = session.execute(stmt).scalar_one_or_none()
+    if updated is not None:
+        session.execute(
+            update(JobAttempt)
+            .where(
+                JobAttempt.job_id == job_id,
+                JobAttempt.attempt_number == attempts,
+            )
+            .values(
+                outcome="permanent_failure" if permanent else "retryable_failure",
+                finished_at=func.now(),
+                error_code="permanent" if permanent else "transient",
+                error_message=error[: settings.max_error_chars],
+            )
+        )
     session.commit()
     if updated is None:
         return FailResult(outcome="lost", attempts=attempts, max_attempts=max_attempts)
@@ -245,9 +310,28 @@ def reap_expired_leases(session: Session) -> ReapResult:
             lease_expires_at=null(),
             updated_at=func.now(),
         )
-        .returning(Job.status)
+        .returning(Job.status, Job.attempts, Job.id)
     )
     rows = session.execute(stmt).all()
+    for status, attempt_number, job_id in rows:
+        message = (
+            "attempts exhausted after worker lease expired"
+            if status == JobStatus.failed.value
+            else "worker lease expired; job re-queued"
+        )
+        session.execute(
+            update(JobAttempt)
+            .where(
+                JobAttempt.job_id == job_id,
+                JobAttempt.attempt_number == attempt_number,
+            )
+            .values(
+                outcome="lease_expired",
+                finished_at=func.now(),
+                error_code="lease_expired",
+                error_message=message,
+            )
+        )
     session.commit()
     requeued = sum(1 for row in rows if row[0] == JobStatus.pending.value)
     dead_lettered = sum(1 for row in rows if row[0] == JobStatus.failed.value)
