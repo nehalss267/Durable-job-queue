@@ -8,6 +8,7 @@ from app.handlers.registry import (
     HandlerContext,
     PermanentJobError,
     TransientJobError,
+    parse_retry_after,
     register,
 )
 from app.models import Job
@@ -45,8 +46,10 @@ def partner_call(job: Job, ctx: HandlerContext) -> dict[str, Any]:
         raise TransientJobError(f"partner API request failed: {exc}") from exc
 
     if response.status_code == 429 or response.status_code >= 500:
+        retry_after = parse_retry_after(response.headers.get("Retry-After"))
         raise TransientJobError(
-            f"partner API returned {response.status_code}: {response.text[:500]}"
+            f"partner API returned {response.status_code}: {response.text[:500]}",
+            retry_after_seconds=retry_after,
         )
     if response.status_code >= 400:
         raise PermanentJobError(
